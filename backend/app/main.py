@@ -1,0 +1,238 @@
+from __future__ import annotations
+
+import hmac
+import json
+import os
+import sqlite3
+import time
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+import httpx
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, Header, HTTPException, status
+from pydantic import BaseModel, Field
+
+load_dotenv()
+
+APP_ENV = os.getenv("APP_ENV", "development").lower()
+ACCESS_TOKEN = os.getenv("APP_ACCESS_TOKEN", "")
+DB_PATH = Path(os.getenv("DATABASE_PATH", "./data/parcelflow.db"))
+SHIPROCKET_BASE = os.getenv("SHIPROCKET_BASE_URL", "https://apiv2.shiprocket.in/v1/external").rstrip("/")
+SHIPROCKET_EMAIL = os.getenv("SHIPROCKET_EMAIL", "")
+SHIPROCKET_PASSWORD = os.getenv("SHIPROCKET_PASSWORD", "")
+SHIPROCKET_TIMEOUT = float(os.getenv("SHIPROCKET_TIMEOUT_SECONDS", "20"))
+TOKEN_CACHE: dict[str, Any] = {"token": None, "expires_at": 0.0}
+
+app = FastAPI(title="ParcelFlow Private Tracking API", version="1.0.0")
+
+
+@contextmanager
+def db():
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def init_db() -> None:
+    with db() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS shipments (
+                id TEXT PRIMARY KEY,
+                awb TEXT NOT NULL UNIQUE,
+                courier TEXT NOT NULL DEFAULT 'Auto-detect',
+                created_at TEXT NOT NULL,
+                last_checked_at TEXT,
+                tracking_json TEXT
+            )
+        """)
+
+
+@app.on_event("startup")
+def startup() -> None:
+    init_db()
+
+
+def require_access(authorization: str | None = Header(default=None)) -> None:
+    if not ACCESS_TOKEN or len(ACCESS_TOKEN) < 32:
+        raise HTTPException(status_code=503, detail="Backend access token is not configured securely.")
+    expected = f"Bearer {ACCESS_TOKEN}"
+    if not authorization or not hmac.compare_digest(authorization, expected):
+        raise HTTPException(status_code=401, detail="Authentication required.")
+
+
+class ShipmentCreate(BaseModel):
+    awb: str = Field(min_length=4, max_length=64, pattern=r"^[A-Za-z0-9-]+$")
+    courier: str = Field(default="Auto-detect", max_length=40)
+
+
+def shiprocket_token() -> str:
+    now = time.time()
+    cached = TOKEN_CACHE.get("token")
+    if cached and now < float(TOKEN_CACHE.get("expires_at", 0)):
+        return str(cached)
+    if not SHIPROCKET_EMAIL or not SHIPROCKET_PASSWORD:
+        raise HTTPException(status_code=503, detail="Shiprocket API user is not configured on the backend.")
+    try:
+        response = httpx.post(
+            f"{SHIPROCKET_BASE}/auth/login",
+            json={"email": SHIPROCKET_EMAIL, "password": SHIPROCKET_PASSWORD},
+            timeout=SHIPROCKET_TIMEOUT,
+        )
+        response.raise_for_status()
+        token = response.json().get("token")
+        if not token:
+            raise ValueError("Authentication response did not include a token.")
+    except (httpx.HTTPError, ValueError, json.JSONDecodeError):
+        raise HTTPException(status_code=502, detail="Shiprocket authentication failed. Check backend configuration.")
+    TOKEN_CACHE.update(token=token, expires_at=now + 9 * 24 * 60 * 60)
+    return str(token)
+
+
+def fetch_tracking(awb: str) -> dict[str, Any]:
+    token = shiprocket_token()
+    try:
+        response = httpx.get(
+            f"{SHIPROCKET_BASE}/courier/track/awb/{awb}",
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+            timeout=SHIPROCKET_TIMEOUT,
+        )
+        if response.status_code == 401:
+            TOKEN_CACHE.update(token=None, expires_at=0)
+            token = shiprocket_token()
+            response = httpx.get(
+                f"{SHIPROCKET_BASE}/courier/track/awb/{awb}",
+                headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+                timeout=SHIPROCKET_TIMEOUT,
+            )
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise ValueError("Unexpected tracking response.")
+        return payload
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 404:
+            raise HTTPException(status_code=404, detail="AWB was not found by Shiprocket.")
+        raise HTTPException(status_code=502, detail="Shiprocket tracking request failed.")
+    except (httpx.HTTPError, ValueError, json.JSONDecodeError):
+        raise HTTPException(status_code=502, detail="Could not retrieve a valid Shiprocket tracking response.")
+
+
+def normalize_tracking(awb: str, payload: dict[str, Any]) -> dict[str, Any]:
+    data = payload.get("tracking_data") or payload
+    if not isinstance(data, dict):
+        data = {}
+    raw_scans = data.get("shipment_track_activities") or data.get("track_activities") or []
+    if not isinstance(raw_scans, list):
+        raw_scans = []
+    scans = [
+        {key: event[key] for key in ("date", "activity", "location", "status", "sr-status", "sr_status") if event.get(key) is not None}
+        for event in raw_scans if isinstance(event, dict)
+    ]
+    track = data.get("shipment_track") or []
+    latest = track[0] if isinstance(track, list) and track and isinstance(track[0], dict) else {}
+    verified = bool(data.get("track_status")) or bool(scans) or bool(track)
+    estimated_delivery = data.get("etd") or latest.get("edd") or "Not supplied by provider"
+    return {
+        "awb": awb,
+        "courier": data.get("courier_name") or latest.get("courier_name") or "Shiprocket",
+        "status": data.get("shipment_status") or data.get("current_status") or latest.get("current_status") or ("Tracking update received" if verified else "No verified scan yet"),
+        "destination": latest.get("destination") or data.get("destination") or "Not supplied by provider",
+        "origin": latest.get("origin") or data.get("origin") or "Not supplied by provider",
+        "eta": estimated_delivery,
+        "estimated_delivery": estimated_delivery,
+        "verified": verified,
+        "last_updated": datetime.now(timezone.utc).isoformat(),
+        "scans": scans,
+    }
+
+
+@app.get("/api/v1/health")
+def health():
+    return {
+        "status": "ok",
+        "provider_configured": bool(SHIPROCKET_EMAIL and SHIPROCKET_PASSWORD),
+        "access_configured": bool(ACCESS_TOKEN and len(ACCESS_TOKEN) >= 32),
+        "environment": APP_ENV,
+    }
+
+
+@app.get("/api/v1/shipments", dependencies=[Depends(require_access)])
+def list_shipments():
+    with db() as conn:
+        rows = conn.execute("SELECT * FROM shipments ORDER BY created_at DESC").fetchall()
+    return {"items": [shipment_record(row) for row in rows], "limit": 30}
+
+
+def shipment_record(row: sqlite3.Row) -> dict[str, Any]:
+    normalized = json.loads(row["tracking_json"]) if row["tracking_json"] else None
+    return {
+        "id": row["id"], "awb": row["awb"], "courier": row["courier"],
+        "created_at": row["created_at"], "last_checked_at": row["last_checked_at"],
+        "tracking": normalized,
+    }
+
+
+@app.post("/api/v1/shipments", dependencies=[Depends(require_access)], status_code=status.HTTP_201_CREATED)
+def add_shipment(item: ShipmentCreate):
+    awb = item.awb.strip()
+    courier = "Shiprocket" if item.courier == "Auto-detect" else item.courier
+    if courier != "Shiprocket":
+        raise HTTPException(status_code=400, detail="Only Shiprocket tracking is connected in this release.")
+    with db() as conn:
+        count = conn.execute("SELECT COUNT(*) FROM shipments").fetchone()[0]
+        if count >= 30:
+            raise HTTPException(status_code=409, detail="The 30-shipment account limit has been reached.")
+        if conn.execute("SELECT 1 FROM shipments WHERE lower(awb)=lower(?)", (awb,)).fetchone():
+            raise HTTPException(status_code=409, detail="This AWB is already saved.")
+        shipment_id = str(uuid4())
+        conn.execute(
+            "INSERT INTO shipments(id, awb, courier, created_at) VALUES(?,?,?,?)",
+            (shipment_id, awb, courier, datetime.now(timezone.utc).isoformat()),
+        )
+    return {"id": shipment_id, "awb": awb, "courier": courier, "status": "saved", "tracking": None}
+
+
+@app.delete("/api/v1/shipments/{shipment_id}", dependencies=[Depends(require_access)])
+def delete_shipment(shipment_id: str):
+    with db() as conn:
+        cursor = conn.execute("DELETE FROM shipments WHERE id=?", (shipment_id,))
+        if cursor.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Shipment not found.")
+    return {"deleted": True}
+
+
+@app.post("/api/v1/shipments/{shipment_id}/refresh", dependencies=[Depends(require_access)])
+def refresh_shipment(shipment_id: str):
+    with db() as conn:
+        row = conn.execute("SELECT * FROM shipments WHERE id=?", (shipment_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Shipment not found.")
+    payload = fetch_tracking(row["awb"])
+    normalized = normalize_tracking(row["awb"], payload)
+    with db() as conn:
+        conn.execute(
+            "UPDATE shipments SET tracking_json=?, last_checked_at=? WHERE id=?",
+            (json.dumps(normalized), datetime.now(timezone.utc).isoformat(), shipment_id),
+        )
+    return {"id": shipment_id, **normalized}
+
+
+@app.get("/api/v1/shipments/{shipment_id}/events", dependencies=[Depends(require_access)])
+def shipment_events(shipment_id: str):
+    with db() as conn:
+        row = conn.execute("SELECT awb, tracking_json FROM shipments WHERE id=?", (shipment_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Shipment not found.")
+    if not row["tracking_json"]:
+        return {"items": [], "message": "Refresh tracking to request provider events."}
+    normalized = json.loads(row["tracking_json"])
+    return {"items": normalized.get("scans", [])}

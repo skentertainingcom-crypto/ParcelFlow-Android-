@@ -1,0 +1,28 @@
+{
+  "expo": {
+    "name": "Medkart Track Centre",
+    "slug": "medkart-track-centre",
+    "scheme": "medkarttrack",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "android": {
+      "package": "com.medkart.trackcentre",
+      "versionCode": 1,
+      "adaptiveIcon": {
+        "backgroundColor": "#080D1B",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      }
+    },
+    "ios": {
+      "supportsTablet": true
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
+    },
+    "plugins": [
+      "expo-secure-store"
+    ]
+  }
+}

@@ -1,0 +1,34 @@
+# Secrets and local environment files
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+
+# Dependencies and generated builds
+node_modules/
+**/node_modules/
+.expo/
+**/.expo/
+dist/
+build/
+android/
+ios/
+*.keystore
+*.jks
+*.p8
+*.p12
+*.mobileprovision
+
+# Python backend virtual environments, runtime data and bytecode
+**/.venv/
+**/venv/
+**/__pycache__/
+**/*.py[cod]
+backend/data/
+
+# Local logs and OS files
+*.log
+.DS_Store
+Thumbs.db
