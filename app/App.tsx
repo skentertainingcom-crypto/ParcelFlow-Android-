@@ -54,9 +54,9 @@ function Pill({ children, tone = 'cyan' }: { children: React.ReactNode; tone?: '
 export default function App() {
   const [shipments, setShipments] = useState<Shipment[]>(initialShipments);
   const [storageReady, setStorageReady] = useState(false);
-  const [serverUrl, setServerUrl] = useState('');
+  const [serverUrl, setServerUrl] = useState('https://medkart-tracking-api.onrender.com');
   const [accessToken, setAccessToken] = useState('');
-  const [backendStatus, setBackendStatus] = useState('Not connected — local-only mode');
+  const [backendStatus, setBackendStatus] = useState('Checking deployed backend…');
   const [connecting, setConnecting] = useState(false);
 
   useEffect(() => {
@@ -73,17 +73,23 @@ export default function App() {
     (async () => {
       try {
         const [savedUrl, savedToken] = await Promise.all([SecureStore.getItemAsync('parcelflow.api.url'), SecureStore.getItemAsync('parcelflow.api.token')]);
-        if (savedUrl) setServerUrl(savedUrl);
+        const activeUrl = (savedUrl || 'https://medkart-tracking-api.onrender.com').replace(/\/+$/, '');
+        setServerUrl(activeUrl);
         if (savedToken) setAccessToken(savedToken);
-        if (savedUrl && savedToken) {
-          const savedBase = savedUrl.endsWith('/') ? savedUrl.slice(0, -1) : savedUrl;
-          const health = await fetch(savedBase + '/api/v1/health');
-          if (!health.ok) throw new Error('Backend health check failed.');
-          const healthInfo = await health.json();
-          if (!healthInfo.access_configured) throw new Error('Backend access token is not configured.');
-          const result = await apiRequest<{ items: BackendRecord[] }>(savedBase, savedToken, '/api/v1/shipments');
+
+        const health = await fetch(activeUrl + '/api/v1/health');
+        if (!health.ok) throw new Error('Backend health check failed.');
+        const healthInfo = await health.json();
+        if (!healthInfo.access_configured) throw new Error('Backend access token is not configured securely on the server.');
+
+        if (savedToken) {
+          const result = await apiRequest<{ items: BackendRecord[] }>(activeUrl, savedToken, '/api/v1/shipments');
           setShipments((result.items || []).map(fromBackend));
           setBackendStatus(healthInfo.provider_configured ? 'Connected — Shiprocket ready' : 'Connected — Shiprocket API user not configured');
+        } else {
+          setBackendStatus(healthInfo.provider_configured
+            ? 'Backend online — Shiprocket ready; add app access token in Settings'
+            : 'Backend online — Shiprocket API user not configured');
         }
       } catch (error) {
         setBackendStatus(error instanceof Error ? error.message : 'Backend connection unavailable');
