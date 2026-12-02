@@ -1,0 +1,84 @@
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(BACKEND_ROOT))
+os.environ["APP_ACCESS_TOKEN"] = "T" * 48
+os.environ["DATABASE_PATH"] = str(Path(tempfile.gettempdir()) / "medkart-ci-test.db")
+
+from fastapi.testclient import TestClient
+from app import main
+
+
+class FakeResponse:
+    def __init__(self, payload=None, body=""):
+        self.payload = payload or {}
+        self.text = body
+
+    def json(self):
+        return self.payload
+
+    def raise_for_status(self):
+        return None
+
+
+class TrackingApiTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        main.DB_PATH = Path(self.temp.name) / "test.db"
+        main.ACCESS_TOKEN = "T" * 48
+        main.init_db()
+        self.context = TestClient(main.app)
+        self.client = self.context.__enter__()
+        self.headers = {"Authorization": "Bearer " + ("T" * 48)}
+
+    def tearDown(self):
+        self.context.__exit__(None, None, None)
+        self.temp.cleanup()
+
+    def test_shiprocket_crud_auth_and_scan_history(self):
+        self.assertEqual(self.client.get("/api/v1/shipments").status_code, 401)
+        created = self.client.post("/api/v1/shipments", json={"awb": "TEST12345", "courier": "Shiprocket"}, headers=self.headers)
+        self.assertEqual(created.status_code, 201)
+        shipment_id = created.json()["id"]
+        duplicate = self.client.post("/api/v1/shipments", json={"awb": "TEST12345", "courier": "Shiprocket"}, headers=self.headers)
+        self.assertEqual(duplicate.status_code, 409)
+        main.fetch_tracking = lambda awb: {"tracking_data": {"track_status": 1, "shipment_track": [{"current_status": "IN TRANSIT", "destination": "Jaipur"}], "shipment_track_activities": [{"date": "2026-12-02", "activity": "Arrived", "location": "Jaipur"}]}}
+        refreshed = self.client.post(f"/api/v1/shipments/{shipment_id}/refresh", headers=self.headers)
+        self.assertEqual(refreshed.status_code, 200)
+        self.assertTrue(refreshed.json()["verified"])
+        events = self.client.get(f"/api/v1/shipments/{shipment_id}/events", headers=self.headers)
+        self.assertEqual(len(events.json()["items"]), 1)
+        self.assertEqual(self.client.delete(f"/api/v1/shipments/{shipment_id}", headers=self.headers).status_code, 200)
+
+    def test_bluedart_jwt_and_xml_normalization(self):
+        main.BLUE_DART_CLIENT_ID = "test-client"
+        main.BLUE_DART_CLIENT_SECRET = "test-secret"
+        main.BLUE_DART_LOGIN_ID = "TESTLOGIN"
+        main.BLUE_DART_LICENCE_KEY = "TESTLICENCE"
+        main.BLUE_DART_TOKEN_CACHE.update(token=None, expires_at=0)
+
+        def fake_get(url, **kwargs):
+            if "token/v1/login" in url:
+                return FakeResponse(payload={"JWTToken": "test-jwt"})
+            xml = "<ShipmentData><Shipment><Status>IN TRANSIT</Status><ExpectedDeliveryDate>04 Dec 2026</ExpectedDeliveryDate><Scans><ScanDetail><Scan>Arrived</Scan><ScanCode>IT</ScanCode><ScanDate>02-Dec-2026</ScanDate><ScanTime>10:30</ScanTime><ScannedLocation>Jaipur</ScannedLocation></ScanDetail></Scans></Shipment></ShipmentData>"
+            return FakeResponse(body=xml)
+
+        with patch.object(main.httpx, "get", side_effect=fake_get):
+            tracking = main.fetch_bluedart_tracking("TEST12345")
+        self.assertEqual(tracking["courier"], "Blue Dart")
+        self.assertEqual(tracking["status"], "IN TRANSIT")
+        self.assertTrue(tracking["verified"])
+        self.assertEqual(tracking["scans"][0]["location"], "Jaipur")
+
+    def test_unimplemented_courier_is_rejected(self):
+        response = self.client.post("/api/v1/shipments", json={"awb": "TEST98765", "courier": "Delhivery"}, headers=self.headers)
+        self.assertEqual(response.status_code, 400)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -18,5 +18,13 @@ services:
         sync: false
       - key: SHIPROCKET_PASSWORD
         sync: false
+      - key: BLUE_DART_CONSUMER_KEY
+        sync: false
+      - key: BLUE_DART_CONSUMER_SECRET
+        sync: false
+      - key: BLUE_DART_LOGIN_ID
+        sync: false
+      - key: BLUE_DART_LICENCE_KEY
+        sync: false
       - key: DATABASE_PATH
         value: /tmp/parcelflow.db

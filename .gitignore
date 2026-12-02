@@ -22,7 +22,7 @@ ios/
 *.mobileprovision
 
 # Python backend virtual environments, runtime data and bytecode
-**/.venv/
+**/.venv*/
 **/venv/
 **/__pycache__/
 **/*.py[cod]

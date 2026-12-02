@@ -5,6 +5,7 @@ import json
 import os
 import sqlite3
 import time
+import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,6 +27,13 @@ SHIPROCKET_EMAIL = os.getenv("SHIPROCKET_EMAIL", "")
 SHIPROCKET_PASSWORD = os.getenv("SHIPROCKET_PASSWORD", "")
 SHIPROCKET_TIMEOUT = float(os.getenv("SHIPROCKET_TIMEOUT_SECONDS", "20"))
 TOKEN_CACHE: dict[str, Any] = {"token": None, "expires_at": 0.0}
+BLUE_DART_CLIENT_ID = os.getenv("BLUE_DART_CONSUMER_KEY", "")
+BLUE_DART_CLIENT_SECRET = os.getenv("BLUE_DART_CONSUMER_SECRET", "")
+BLUE_DART_LOGIN_ID = os.getenv("BLUE_DART_LOGIN_ID", "")
+BLUE_DART_LICENCE_KEY = os.getenv("BLUE_DART_LICENCE_KEY", "")
+BLUE_DART_TOKEN_URL = os.getenv("BLUE_DART_TOKEN_URL", "https://apigateway.bluedart.com/in/transportation/token/v1/login")
+BLUE_DART_TRACKING_URL = os.getenv("BLUE_DART_TRACKING_URL", "https://apigateway.bluedart.com/in/transportation/tracking/v1/shipment")
+BLUE_DART_TOKEN_CACHE: dict[str, Any] = {"token": None, "expires_at": 0.0}
 
 app = FastAPI(title="ParcelFlow Private Tracking API", version="1.0.0")
 
@@ -126,6 +134,93 @@ def fetch_tracking(awb: str) -> dict[str, Any]:
         raise HTTPException(status_code=502, detail="Could not retrieve a valid Shiprocket tracking response.")
 
 
+def bluedart_token() -> str:
+    now = time.time()
+    cached = BLUE_DART_TOKEN_CACHE.get("token")
+    if cached and now < float(BLUE_DART_TOKEN_CACHE.get("expires_at", 0)):
+        return str(cached)
+    if not BLUE_DART_CLIENT_ID or not BLUE_DART_CLIENT_SECRET:
+        raise HTTPException(status_code=503, detail="Blue Dart consumer credentials are not configured.")
+    try:
+        response = httpx.get(
+            BLUE_DART_TOKEN_URL,
+            headers={"ClientID": BLUE_DART_CLIENT_ID, "clientSecret": BLUE_DART_CLIENT_SECRET},
+            timeout=SHIPROCKET_TIMEOUT,
+        )
+        response.raise_for_status()
+        token = response.json().get("JWTToken")
+        if not token:
+            raise ValueError("Missing JWTToken.")
+    except (httpx.HTTPError, ValueError, json.JSONDecodeError):
+        raise HTTPException(status_code=502, detail="Blue Dart authentication failed. Check API approval and credentials.")
+    BLUE_DART_TOKEN_CACHE.update(token=token, expires_at=now + 23 * 60 * 60)
+    return str(token)
+
+
+def fetch_bluedart_tracking(awb: str) -> dict[str, Any]:
+    if not BLUE_DART_LOGIN_ID or not BLUE_DART_LICENCE_KEY:
+        raise HTTPException(status_code=503, detail="Blue Dart Login ID and Licence Key are required for tracking.")
+    token = bluedart_token()
+    try:
+        response = httpx.get(
+            BLUE_DART_TRACKING_URL,
+            params={
+                "handler": "tnt", "action": "custawbquery", "loginid": BLUE_DART_LOGIN_ID,
+                "awb": "awb", "numbers": awb, "format": "xml", "lickey": BLUE_DART_LICENCE_KEY,
+                "verno": "1", "scan": "1",
+            },
+            headers={"JWTToken": token, "Accept": "application/xml"},
+            timeout=SHIPROCKET_TIMEOUT,
+        )
+        response.raise_for_status()
+        root = ET.fromstring(response.text)
+    except httpx.HTTPStatusError:
+        raise HTTPException(status_code=502, detail="Blue Dart tracking request was rejected.")
+    except (httpx.HTTPError, ET.ParseError):
+        raise HTTPException(status_code=502, detail="Could not retrieve a valid Blue Dart tracking response.")
+
+    def local_name(element: ET.Element) -> str:
+        return element.tag.rsplit("}", 1)[-1].lower()
+
+    def child_text(element: ET.Element, *names: str) -> str:
+        wanted = {name.lower() for name in names}
+        for node in element.iter():
+            if local_name(node) in wanted and node.text and node.text.strip():
+                return node.text.strip()
+        return ""
+
+    provider_error = child_text(root, "Error", "ErrorMessage")
+    if provider_error:
+        raise HTTPException(status_code=502, detail="Blue Dart returned a tracking error. Verify API approval and account access.")
+    shipment = next((node for node in root.iter() if local_name(node) == "shipment"), None)
+    if shipment is None:
+        raise HTTPException(status_code=404, detail="Blue Dart did not return this waybill.")
+
+    scans: list[dict[str, str]] = []
+    for node in shipment.iter():
+        if local_name(node) != "scandetail":
+            continue
+        scan = {
+            "activity": child_text(node, "Scan"),
+            "status": child_text(node, "ScanCode"),
+            "date": child_text(node, "ScanDate"),
+            "time": child_text(node, "ScanTime"),
+            "location": child_text(node, "ScannedLocation"),
+        }
+        scans.append({key: value for key, value in scan.items() if value})
+    current_status = child_text(shipment, "Status")
+    eta = child_text(shipment, "ExpectedDeliveryDate", "ExpectedDateDelivery")
+    return {
+        "awb": awb, "courier": "Blue Dart",
+        "status": current_status or (scans[0].get("activity") if scans else "No verified scan yet"),
+        "destination": child_text(shipment, "Destination") or "Not supplied by provider",
+        "origin": child_text(shipment, "Origin") or "Not supplied by provider",
+        "eta": eta or "Not supplied by provider", "estimated_delivery": eta or "Not supplied by provider",
+        "verified": bool(current_status or scans),
+        "last_updated": datetime.now(timezone.utc).isoformat(), "scans": scans,
+    }
+
+
 def normalize_tracking(awb: str, payload: dict[str, Any]) -> dict[str, Any]:
     data = payload.get("tracking_data") or payload
     if not isinstance(data, dict):
@@ -139,12 +234,20 @@ def normalize_tracking(awb: str, payload: dict[str, Any]) -> dict[str, Any]:
     ]
     track = data.get("shipment_track") or []
     latest = track[0] if isinstance(track, list) and track and isinstance(track[0], dict) else {}
-    verified = bool(data.get("track_status")) or bool(scans) or bool(track)
+    provider_error = str(data.get("error") or "").strip()
+    track_status_value = str(data.get("track_status", "")).strip().lower()
+    track_status_ok = track_status_value not in ("", "0", "false", "none", "no")
+    meaningful_track = any(latest.get(key) for key in ("current_status", "shipment_status", "courier_name", "origin", "destination"))
+    verified = track_status_ok or bool(scans) or meaningful_track
     estimated_delivery = data.get("etd") or latest.get("edd") or "Not supplied by provider"
+    if provider_error:
+        normalized_status = "Tracking permission denied" if "permission" in provider_error.lower() else "Tracking unavailable"
+    else:
+        normalized_status = data.get("shipment_status") or data.get("current_status") or latest.get("current_status") or ("Tracking update received" if verified else "No verified scan yet")
     return {
         "awb": awb,
         "courier": data.get("courier_name") or latest.get("courier_name") or "Shiprocket",
-        "status": data.get("shipment_status") or data.get("current_status") or latest.get("current_status") or ("Tracking update received" if verified else "No verified scan yet"),
+        "status": normalized_status,
         "destination": latest.get("destination") or data.get("destination") or "Not supplied by provider",
         "origin": latest.get("origin") or data.get("origin") or "Not supplied by provider",
         "eta": estimated_delivery,
@@ -157,9 +260,15 @@ def normalize_tracking(awb: str, payload: dict[str, Any]) -> dict[str, Any]:
 
 @app.get("/api/v1/health")
 def health():
+    shiprocket_configured = bool(SHIPROCKET_EMAIL and SHIPROCKET_PASSWORD)
+    blue_dart_configured = bool(
+        BLUE_DART_CLIENT_ID and BLUE_DART_CLIENT_SECRET and BLUE_DART_LOGIN_ID and BLUE_DART_LICENCE_KEY
+    )
     return {
         "status": "ok",
-        "provider_configured": bool(SHIPROCKET_EMAIL and SHIPROCKET_PASSWORD),
+        "provider_configured": shiprocket_configured or blue_dart_configured,
+        "shiprocket_configured": shiprocket_configured,
+        "blue_dart_configured": blue_dart_configured,
         "access_configured": bool(ACCESS_TOKEN and len(ACCESS_TOKEN) >= 32),
         "environment": APP_ENV,
     }
@@ -185,8 +294,8 @@ def shipment_record(row: sqlite3.Row) -> dict[str, Any]:
 def add_shipment(item: ShipmentCreate):
     awb = item.awb.strip()
     courier = "Shiprocket" if item.courier == "Auto-detect" else item.courier
-    if courier != "Shiprocket":
-        raise HTTPException(status_code=400, detail="Only Shiprocket tracking is connected in this release.")
+    if courier not in ("Shiprocket", "Blue Dart"):
+        raise HTTPException(status_code=400, detail="This courier is not connected in this release.")
     with db() as conn:
         count = conn.execute("SELECT COUNT(*) FROM shipments").fetchone()[0]
         if count >= 30:
@@ -216,8 +325,13 @@ def refresh_shipment(shipment_id: str):
         row = conn.execute("SELECT * FROM shipments WHERE id=?", (shipment_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Shipment not found.")
-    payload = fetch_tracking(row["awb"])
-    normalized = normalize_tracking(row["awb"], payload)
+    if row["courier"] == "Blue Dart":
+        normalized = fetch_bluedart_tracking(row["awb"])
+    elif row["courier"] == "Shiprocket":
+        payload = fetch_tracking(row["awb"])
+        normalized = normalize_tracking(row["awb"], payload)
+    else:
+        raise HTTPException(status_code=400, detail="This courier is not connected in this release.")
     with db() as conn:
         conn.execute(
             "UPDATE shipments SET tracking_json=?, last_checked_at=? WHERE id=?",

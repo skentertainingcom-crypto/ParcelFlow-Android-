@@ -23,6 +23,12 @@
     },
     "plugins": [
       "expo-secure-store"
-    ]
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "bf431dd1-cb68-4fb6-931b-22c6106c5d62"
+      }
+    },
+    "owner": "samfar"
   }
 }

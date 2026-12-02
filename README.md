@@ -30,11 +30,11 @@ Open the development session with Expo Go on an Android device. A cloud APK prev
 
 The `backend/` directory now contains a single-owner FastAPI service with SQLite persistence, a 30-AWB server-side limit, bearer-token protection, Shiprocket token caching, and the official AWB tracking endpoint. The Android app can connect to this service from Settings; its backend access token is stored with Expo SecureStore, not AsyncStorage. Shiprocket credentials remain on the backend.
 
-The live adapter is Shiprocket only. Blue Dart, Delhivery, DTDC and other courier choices are not connected and are rejected by the backend rather than being falsely shown as tracked. Tracking cards are marked LIVE only when Shiprocket returns a provider tracking signal or scan data. A local-only AWB is never labelled live.
+Live tracking adapters are available for Shiprocket and Blue Dart. Blue Dart uses the official JWT token endpoint and shipment tracking API; the backend requires the developer Consumer Key/Secret plus the account Login ID and Licence Key. Delhivery, DTDC and other courier choices remain inactive until separately authorised adapters are implemented. Tracking cards are marked LIVE only when the provider returns a verified tracking signal or scan data. A local-only AWB is never labelled live.
 
 ## Backend setup
 
-See [backend/README.md](backend/README.md). Copy `backend/.env.example` to `backend/.env`, configure a random `APP_ACCESS_TOKEN` (at least 32 characters) and a dedicated authorised Shiprocket API user. Keep the real `.env` private and uncommitted. Deploy the backend behind HTTPS with persistent storage before connecting the Android app. The backend currently uses SQLite for a private single-owner deployment; production multi-user use would require a stronger identity model and managed database.
+See [backend/README.md](backend/README.md). Configure a random `APP_ACCESS_TOKEN` (at least 32 characters) and the credentials for the carrier you are authorised to use. Blue Dart requires the Consumer Key/Secret and the separate account Login ID/Licence Key. Keep the real `.env` private and uncommitted. Deploy the backend behind HTTPS with persistent storage before storing real AWBs. The current free Render preview uses ephemeral SQLite storage and is not suitable for production shipment data.
 
 ## Android build
 
@@ -48,10 +48,9 @@ A cloud APK preview profile is configured in `app/eas.json`. EAS account login a
 
 ## Remaining approvals and validation
 
-1. Authorised Shiprocket API user credentials configured locally on the backend (never pasted into chat).
-2. Approval of a private HTTPS backend host and persistent storage location before any real AWBs or customer data are stored remotely.
-3. EAS account login / project linking before cloud APK build.
-4. Test AWB(s) the owner is authorised to track.
-5. Live-provider verification against the actual Shiprocket account before release.
+1. Blue Dart API approval, plus the account Login ID and Licence Key; the Consumer Key/Secret remain server-side only.
+2. Persistent HTTPS backend storage before any real AWBs or customer data are stored remotely.
+3. A test AWB authorised for the connected carrier and a successful live tracking response.
+4. Final Android cloud build and installation verification.
 
-No live provider request has been made yet. No credentials, AWBs, customer data, production notifications or signed APK are configured.
+No real shipment lookup has been verified. No credentials or customer data are committed to Git. The free Render preview must remain test-only until persistent storage is configured.
