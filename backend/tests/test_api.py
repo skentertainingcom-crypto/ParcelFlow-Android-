@@ -96,6 +96,34 @@ class TrackingApiTests(unittest.TestCase):
         self.assertEqual(tracking["scans"][0]["location"], "Delhi Hub")
         self.assertEqual(tracking["scans"][0]["date"], "03 Dec 2026 16:36")
 
+    def test_bluedart_refresh_uses_public_fallback_without_api_credentials(self):
+        created = self.client.post(
+            "/api/v1/shipments",
+            json={"awb": "TEST12345", "courier": "Blue Dart"},
+            headers=self.headers,
+        )
+        shipment_id = created.json()["id"]
+        public_result = {
+            "awb": "TEST12345",
+            "courier": "Blue Dart",
+            "status": "In Transit",
+            "origin": "Ahmedabad",
+            "destination": "Jaipur",
+            "eta": "04 Dec 2026",
+            "verified": True,
+            "scans": [{"location": "Delhi Hub", "activity": "Shipment Further Connected", "date": "03 Dec 2026 16:36"}],
+        }
+        with (
+            patch.object(main, "fetch_bluedart_tracking", side_effect=main.HTTPException(status_code=503, detail="No API credentials")),
+            patch.object(main, "fetch_bluedart_public_tracking", return_value=public_result),
+            patch.object(main, "fetch_universal_tracking", side_effect=AssertionError("fallback should not run")),
+        ):
+            refreshed = self.client.post(f"/api/v1/shipments/{shipment_id}/refresh", headers=self.headers)
+        self.assertEqual(refreshed.status_code, 200)
+        self.assertEqual(refreshed.json()["courier"], "Blue Dart")
+        self.assertTrue(refreshed.json()["verified"])
+        self.assertEqual(refreshed.json()["scans"][0]["location"], "Delhi Hub")
+
     def test_delhivery_is_accepted_for_universal_tracking(self):
         response = self.client.post("/api/v1/shipments", json={"awb": "TEST98765", "courier": "Delhivery"}, headers=self.headers)
         self.assertEqual(response.status_code, 201)
