@@ -34,6 +34,37 @@ function fromBackend(record: BackendRecord): Shipment {
   };
 }
 
+async function loadBackendShipments(base: string, token: string): Promise<Shipment[]> {
+  const [result, cachedRaw] = await Promise.all([
+    apiRequest<{ items: BackendRecord[] }>(base, token, '/api/v1/shipments'),
+    AsyncStorage.getItem('medkart.shipments.v1'),
+  ]);
+  const merged = (result.items || []).map(fromBackend);
+  const known = new Set(merged.map(item => item.id.toLowerCase()));
+  let cached: Shipment[] = [];
+  try {
+    const parsed = cachedRaw ? JSON.parse(cachedRaw) : [];
+    if (Array.isArray(parsed)) cached = parsed.filter((item: Shipment) => item && typeof item.id === 'string' && !item.demo);
+  } catch {
+    cached = [];
+  }
+  for (const item of cached) {
+    const key = item.id.toLowerCase();
+    if (known.has(key) || merged.length >= 30) continue;
+    try {
+      const restored = await apiRequest<BackendRecord>(base, token, '/api/v1/shipments', {
+        method: 'POST',
+        body: JSON.stringify({ awb: item.id, courier: item.courier || 'Auto-detect' }),
+      });
+      merged.push(fromBackend(restored));
+      known.add(key);
+    } catch {
+      merged.push({ ...item, serverId: undefined, status: 'Saved on device — reconnect to sync' });
+    }
+  }
+  return merged;
+}
+
 const palette = {
   bg: '#080D1B', panel: '#111A2E', panel2: '#17233B', line: '#243451',
   text: '#F3F7FF', muted: '#8EA2C3', cyan: '#52D8F2', violet: '#9B8CFF',
@@ -70,9 +101,10 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (storageReady) AsyncStorage.setItem('medkart.shipments.v1', JSON.stringify(shipments.filter(item => !item.serverId))).catch(() => Alert.alert('Save failed', 'Could not save local-only shipments on this device.'));
+    if (storageReady) AsyncStorage.setItem('medkart.shipments.v1', JSON.stringify(shipments)).catch(() => Alert.alert('Save failed', 'Could not save shipments on this device.'));
   }, [shipments, storageReady]);
   useEffect(() => {
+    if (!storageReady) return;
     (async () => {
       try {
         const [savedUrl, savedToken] = await Promise.all([SecureStore.getItemAsync('parcelflow.api.url'), SecureStore.getItemAsync('parcelflow.api.token')]);
@@ -86,8 +118,8 @@ export default function App() {
         if (!healthInfo.access_configured) throw new Error('Backend access token is not configured securely on the server.');
 
         if (savedToken) {
-          const result = await apiRequest<{ items: BackendRecord[] }>(activeUrl, savedToken, '/api/v1/shipments');
-          setShipments((result.items || []).map(fromBackend));
+          const restoredShipments = await loadBackendShipments(activeUrl, savedToken);
+          setShipments(restoredShipments);
           const readyProvider = healthInfo.universal_scraper_configured ? 'Universal multi-carrier ready' : healthInfo.blue_dart_configured ? 'Blue Dart ready' : healthInfo.shiprocket_configured ? 'Shiprocket ready' : 'No courier API configured';
           setBackendStatus('Connected — ' + readyProvider);
         } else {
@@ -98,7 +130,7 @@ export default function App() {
         setBackendStatus(error instanceof Error ? error.message : 'Backend connection unavailable');
       }
     })();
-  }, []);
+  }, [storageReady]);
 
   const [awb, setAwb] = useState('');
   const [courier, setCourier] = useState<Courier>('Auto-detect');
@@ -144,9 +176,9 @@ export default function App() {
       if (!health.ok) throw new Error('Backend health check failed.');
       const healthInfo = await health.json();
       if (!healthInfo.access_configured) throw new Error('Backend access token is not configured.');
-      const result = await apiRequest<{ items: BackendRecord[] }>(base, token, '/api/v1/shipments');
       await Promise.all([SecureStore.setItemAsync('parcelflow.api.url', base), SecureStore.setItemAsync('parcelflow.api.token', token)]);
-      setShipments((result.items || []).map(fromBackend));
+      const restoredShipments = await loadBackendShipments(base, token);
+      setShipments(restoredShipments);
       const readyProvider = healthInfo.universal_scraper_configured ? 'Universal multi-carrier ready' : healthInfo.blue_dart_configured ? 'Blue Dart ready' : healthInfo.shiprocket_configured ? 'Shiprocket ready' : 'No courier API configured';
       setBackendStatus('Connected — ' + readyProvider);
       Alert.alert('Backend connected', readyProvider + ' on the server.');

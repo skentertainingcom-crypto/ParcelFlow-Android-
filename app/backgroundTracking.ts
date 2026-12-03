@@ -33,10 +33,11 @@ function signature(event: ScanEvent): string {
 if (!TaskManager.isTaskDefined(TASK_NAME)) {
   TaskManager.defineTask(TASK_NAME, async () => {
     try {
-      const [base, token, previousRaw] = await Promise.all([
+      const [base, token, previousRaw, cachedRaw] = await Promise.all([
         SecureStore.getItemAsync('parcelflow.api.url'),
         SecureStore.getItemAsync('parcelflow.api.token'),
         AsyncStorage.getItem(SCAN_STATE_KEY),
+        AsyncStorage.getItem('medkart.shipments.v1'),
       ]);
       if (!base || !token) return BackgroundTask.BackgroundTaskResult.Failed;
 
@@ -45,6 +46,28 @@ if (!TaskManager.isTaskDefined(TASK_NAME)) {
       const hasBaseline = Boolean(previousRaw);
       const next: Record<string, string[]> = { ...previous };
       const items = (list.items || []).slice(0, 30);
+      const existingAwbs = new Set(items.map(item => item.awb.toLowerCase()));
+      let cached: { id?: string; awb?: string; courier?: string }[] = [];
+      try {
+        const parsed = cachedRaw ? JSON.parse(cachedRaw) : [];
+        if (Array.isArray(parsed)) cached = parsed;
+      } catch {
+        cached = [];
+      }
+      for (const item of cached) {
+        const awb = item.awb || item.id || '';
+        if (!awb || existingAwbs.has(awb.toLowerCase()) || items.length >= 30) continue;
+        try {
+          const restored = await request<ShipmentRecord>(base, token, '/api/v1/shipments', {
+            method: 'POST',
+            body: JSON.stringify({ awb, courier: item.courier || 'Auto-detect' }),
+          });
+          items.push(restored);
+          existingAwbs.add(awb.toLowerCase());
+        } catch {
+          // Keep trying the remaining cached shipments if one cannot be restored.
+        }
+      }
 
       for (let index = 0; index < items.length; index += 4) {
         const batch = items.slice(index, index + 4);
