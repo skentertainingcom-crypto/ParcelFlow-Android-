@@ -81,6 +81,9 @@ class TrackingApiTests(unittest.TestCase):
         <div><label>Status </label><p>In Transit Await Delivery Information</p></div>
         <h4><label>Expected Date of Delivery &nbsp;</label> 04 Dec 2026</h4>
         <table>
+          <tr><th>Pickup Date</th><td>02 Dec 2026</td></tr>
+          <tr><th>From</th><td>Ahmedabad</td></tr>
+          <tr><th>To</th><td>Jaipur</td></tr>
           <tr><th>Location</th><th>Details</th><th>Date</th><th>Time</th></tr>
           <tr><td>Delhi Hub</td><td>Shipment Further Connected</td><td>03 Dec 2026</td><td>16:36</td></tr>
           <tr><td>Ahmedabad Hub</td><td>Shipment Arrived</td><td>03 Dec 2026</td><td>04:22</td></tr>
@@ -91,6 +94,9 @@ class TrackingApiTests(unittest.TestCase):
         self.assertEqual(tracking["courier"], "Blue Dart")
         self.assertEqual(tracking["status"], "In Transit Await Delivery Information")
         self.assertEqual(tracking["eta"], "04 Dec 2026")
+        self.assertEqual(tracking["origin"], "Ahmedabad")
+        self.assertEqual(tracking["destination"], "Jaipur")
+        self.assertEqual(tracking["pickup_date"], "02 Dec 2026")
         self.assertTrue(tracking["verified"])
         self.assertEqual(len(tracking["scans"]), 2)
         self.assertEqual(tracking["scans"][0]["location"], "Delhi Hub")

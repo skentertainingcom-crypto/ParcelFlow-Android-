@@ -259,10 +259,12 @@ class _BlueDartPageParser(HTMLParser):
             self._cell = None
 
 
-def _bluedart_label_value(page: str, label: str) -> str:
-    pattern = rf"<label[^>]*>\s*{re.escape(label)}\s*</label>\s*(?:<p[^>]*>)?\s*([^<]+)"
-    match = re.search(pattern, page, re.IGNORECASE)
-    return unescape(match.group(1)).strip() if match else ""
+def _bluedart_table_value(page: str, label: str) -> str:
+    pattern = rf"<tr[^>]*>\s*<th[^>]*>\s*{re.escape(label)}\s*</th>\s*<td[^>]*>(.*?)</td>"
+    match = re.search(pattern, page, re.IGNORECASE | re.DOTALL)
+    if not match:
+        return ""
+    return " ".join(unescape(re.sub(r"<[^>]+>", " ", match.group(1))).split())
 
 
 def fetch_bluedart_public_tracking(awb: str) -> dict[str, Any]:
@@ -334,8 +336,9 @@ def fetch_bluedart_public_tracking(awb: str) -> dict[str, Any]:
         "courier": "Blue Dart",
         "source": "Blue Dart public TrackDart",
         "status": current_status or scans[0]["activity"],
-        "destination": _bluedart_label_value(page, "Destination") or "Not supplied by provider",
-        "origin": _bluedart_label_value(page, "Origin") or "Not supplied by provider",
+        "destination": _bluedart_table_value(page, "To") or "Not supplied by provider",
+        "origin": _bluedart_table_value(page, "From") or "Not supplied by provider",
+        "pickup_date": _bluedart_table_value(page, "Pickup Date") or "Not supplied by provider",
         "eta": eta or "Not supplied by provider",
         "estimated_delivery": eta or "Not supplied by provider",
         "verified": bool(scans or current_status),
