@@ -34,8 +34,11 @@ BLUE_DART_LICENCE_KEY = os.getenv("BLUE_DART_LICENCE_KEY", "")
 BLUE_DART_TOKEN_URL = os.getenv("BLUE_DART_TOKEN_URL", "https://apigateway.bluedart.com/in/transportation/token/v1/login")
 BLUE_DART_TRACKING_URL = os.getenv("BLUE_DART_TRACKING_URL", "https://apigateway.bluedart.com/in/transportation/tracking/v1/shipment")
 BLUE_DART_TOKEN_CACHE: dict[str, Any] = {"token": None, "expires_at": 0.0}
+SCRAPER_HOSTPORT = os.getenv("SCRAPER_HOSTPORT", "").strip()
+SCRAPER_TOKEN = os.getenv("SCRAPER_TOKEN", "")
+SCRAPER_TIMEOUT = min(max(float(os.getenv("SCRAPER_TIMEOUT_SECONDS", "120")), 5.0), 125.0)
 
-app = FastAPI(title="ParcelFlow Private Tracking API", version="1.0.0")
+app = FastAPI(title="ParcelFlow Private Tracking API", version="1.1.0")
 
 
 @contextmanager
@@ -258,6 +261,74 @@ def normalize_tracking(awb: str, payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def fetch_universal_tracking(awb: str, courier: str = "Auto-detect") -> dict[str, Any]:
+    if not SCRAPER_HOSTPORT or not SCRAPER_TOKEN:
+        raise HTTPException(status_code=503, detail="Universal tracking engine is not configured on the backend.")
+    tracking_request: dict[str, Any] = {
+        "number": awb,
+        "budgetMs": min(110_000, int((SCRAPER_TIMEOUT - 5) * 1000)),
+    }
+    carrier_ids = {
+        "Shiprocket": "shiprocket",
+        "Blue Dart": "blue-dart",
+        "Delhivery": "delhivery",
+        "DTDC": "dtdc",
+    }
+    if courier in carrier_ids:
+        tracking_request["carrier"] = carrier_ids[courier]
+    try:
+        response = httpx.post(
+            f"http://{SCRAPER_HOSTPORT}/v1/track",
+            headers={"Authorization": f"Bearer {SCRAPER_TOKEN}", "Accept": "application/json"},
+            json=tracking_request,
+            timeout=SCRAPER_TIMEOUT,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        result = payload.get("result") if isinstance(payload, dict) else None
+        if not isinstance(result, dict):
+            raise ValueError("Unexpected universal tracking response.")
+    except httpx.HTTPStatusError as exc:
+        code = exc.response.status_code
+        if code == 404:
+            raise HTTPException(status_code=404, detail="No carrier returned tracking history for this number.")
+        if code == 429:
+            raise HTTPException(status_code=429, detail="Tracking service is busy or rate-limited. Try again later.")
+        if code == 400:
+            raise HTTPException(status_code=400, detail="The carrier requires additional tracking information or a valid number.")
+        raise HTTPException(status_code=502, detail="Universal tracking service could not retrieve this shipment.")
+    except (httpx.HTTPError, ValueError, json.JSONDecodeError):
+        raise HTTPException(status_code=502, detail="Universal tracking service returned an invalid or unavailable response.")
+
+    scans = []
+    for event in result.get("events") or []:
+        if not isinstance(event, dict):
+            continue
+        scan = {
+            "date": event.get("time") or event.get("instant") or event.get("local_time"),
+            "activity": event.get("description") or event.get("original_description") or event.get("stage"),
+            "location": event.get("location"),
+            "status": event.get("stage"),
+            "stage_source": event.get("stage_source"),
+        }
+        scans.append({key: value for key, value in scan.items() if value not in (None, "")})
+
+    current_status = result.get("status") or result.get("current_stage") or "No verified scan yet"
+    return {
+        "awb": awb,
+        "courier": payload.get("carrier") or "Unknown courier",
+        "source": payload.get("source") or "Universal Parcel Scraper",
+        "status": current_status,
+        "destination": "Not supplied by carrier",
+        "origin": "Not supplied by carrier",
+        "eta": result.get("expected_delivery") or "Not supplied by carrier",
+        "estimated_delivery": result.get("expected_delivery") or "Not supplied by carrier",
+        "verified": bool(scans or result.get("status") or result.get("current_stage")),
+        "last_updated": result.get("last_update") or datetime.now(timezone.utc).isoformat(),
+        "scans": scans,
+    }
+
+
 @app.get("/api/v1/health")
 def health():
     shiprocket_configured = bool(SHIPROCKET_EMAIL and SHIPROCKET_PASSWORD)
@@ -266,9 +337,10 @@ def health():
     )
     return {
         "status": "ok",
-        "provider_configured": shiprocket_configured or blue_dart_configured,
+        "provider_configured": shiprocket_configured or blue_dart_configured or bool(SCRAPER_HOSTPORT and SCRAPER_TOKEN),
         "shiprocket_configured": shiprocket_configured,
         "blue_dart_configured": blue_dart_configured,
+        "universal_scraper_configured": bool(SCRAPER_HOSTPORT and SCRAPER_TOKEN),
         "access_configured": bool(ACCESS_TOKEN and len(ACCESS_TOKEN) >= 32),
         "environment": APP_ENV,
     }
@@ -293,9 +365,9 @@ def shipment_record(row: sqlite3.Row) -> dict[str, Any]:
 @app.post("/api/v1/shipments", dependencies=[Depends(require_access)], status_code=status.HTTP_201_CREATED)
 def add_shipment(item: ShipmentCreate):
     awb = item.awb.strip()
-    courier = "Shiprocket" if item.courier == "Auto-detect" else item.courier
-    if courier not in ("Shiprocket", "Blue Dart"):
-        raise HTTPException(status_code=400, detail="This courier is not connected in this release.")
+    courier = item.courier.strip()
+    if courier not in ("Auto-detect", "Shiprocket", "Blue Dart", "Delhivery", "DTDC", "Other"):
+        raise HTTPException(status_code=400, detail="Unsupported courier selection.")
     with db() as conn:
         count = conn.execute("SELECT COUNT(*) FROM shipments").fetchone()[0]
         if count >= 30:
@@ -325,13 +397,20 @@ def refresh_shipment(shipment_id: str):
         row = conn.execute("SELECT * FROM shipments WHERE id=?", (shipment_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Shipment not found.")
+    normalized = None
     if row["courier"] == "Blue Dart":
-        normalized = fetch_bluedart_tracking(row["awb"])
+        try:
+            normalized = fetch_bluedart_tracking(row["awb"])
+        except HTTPException:
+            normalized = None
     elif row["courier"] == "Shiprocket":
-        payload = fetch_tracking(row["awb"])
-        normalized = normalize_tracking(row["awb"], payload)
-    else:
-        raise HTTPException(status_code=400, detail="This courier is not connected in this release.")
+        try:
+            payload = fetch_tracking(row["awb"])
+            normalized = normalize_tracking(row["awb"], payload)
+        except HTTPException:
+            normalized = None
+    if not normalized or not normalized.get("verified"):
+        normalized = fetch_universal_tracking(row["awb"], row["courier"])
     with db() as conn:
         conn.execute(
             "UPDATE shipments SET tracking_json=?, last_checked_at=? WHERE id=?",

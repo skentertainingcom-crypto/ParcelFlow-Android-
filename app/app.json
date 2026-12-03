@@ -1,14 +1,14 @@
 {
   "expo": {
-    "name": "Medkart Track Centre",
-    "slug": "medkart-track-centre",
-    "scheme": "medkarttrack",
+    "name": "ParcelFlow",
+    "slug": "parcelflow",
+    "scheme": "parcelflow",
     "version": "0.1.0",
     "orientation": "portrait",
     "userInterfaceStyle": "dark",
     "android": {
       "package": "com.medkart.trackcentre",
-      "versionCode": 1,
+      "versionCode": 2,
       "adaptiveIcon": {
         "backgroundColor": "#080D1B",
         "foregroundImage": "./assets/android-icon-foreground.png",

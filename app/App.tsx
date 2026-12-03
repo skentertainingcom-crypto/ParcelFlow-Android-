@@ -39,10 +39,7 @@ const palette = {
   green: '#57D6A0', amber: '#F7C66B',
 };
 
-const initialShipments: Shipment[] = [
-  { id: 'DEMO-AWB-482901', courier: 'Blue Dart', status: 'In transit', destination: 'Jaipur, Rajasthan', eta: 'Demo only', demo: true },
-  { id: 'DEMO-AWB-731650', courier: 'Shiprocket', status: 'Label created', destination: 'Destination pending', eta: 'Demo only', demo: true },
-];
+const initialShipments: Shipment[] = [];
 
 const couriers: Courier[] = ['Auto-detect', 'Shiprocket', 'Blue Dart', 'Delhivery', 'DTDC', 'Other'];
 
@@ -61,7 +58,7 @@ export default function App() {
 
   useEffect(() => {
     AsyncStorage.getItem('medkart.shipments.v1')
-      .then(raw => { if (raw) { const parsed = JSON.parse(raw); if (Array.isArray(parsed)) setShipments(parsed); } })
+      .then(raw => { if (raw) { const parsed = JSON.parse(raw); if (Array.isArray(parsed)) setShipments(parsed.filter((item: Shipment) => !item.demo)); } })
       .catch(() => Alert.alert('Local storage unavailable', 'Shipment list could not be restored.'))
       .finally(() => setStorageReady(true));
   }, []);
@@ -85,10 +82,10 @@ export default function App() {
         if (savedToken) {
           const result = await apiRequest<{ items: BackendRecord[] }>(activeUrl, savedToken, '/api/v1/shipments');
           setShipments((result.items || []).map(fromBackend));
-          const readyProvider = healthInfo.blue_dart_configured ? 'Blue Dart ready' : (healthInfo.shiprocket_configured || healthInfo.provider_configured) ? 'Shiprocket ready' : 'No courier API configured';
+          const readyProvider = healthInfo.universal_scraper_configured ? 'Universal multi-carrier ready' : healthInfo.blue_dart_configured ? 'Blue Dart ready' : healthInfo.shiprocket_configured ? 'Shiprocket ready' : 'No courier API configured';
           setBackendStatus('Connected — ' + readyProvider);
         } else {
-          const readyProvider = healthInfo.blue_dart_configured ? 'Blue Dart ready' : (healthInfo.shiprocket_configured || healthInfo.provider_configured) ? 'Shiprocket ready' : 'No courier API configured';
+          const readyProvider = healthInfo.universal_scraper_configured ? 'Universal multi-carrier ready' : healthInfo.blue_dart_configured ? 'Blue Dart ready' : healthInfo.shiprocket_configured ? 'Shiprocket ready' : 'No courier API configured';
           setBackendStatus('Backend online — ' + readyProvider + '; add app access token in Settings');
         }
       } catch (error) {
@@ -123,7 +120,7 @@ export default function App() {
       const result = await apiRequest<{ items: BackendRecord[] }>(base, token, '/api/v1/shipments');
       await Promise.all([SecureStore.setItemAsync('parcelflow.api.url', base), SecureStore.setItemAsync('parcelflow.api.token', token)]);
       setShipments((result.items || []).map(fromBackend));
-      const readyProvider = healthInfo.blue_dart_configured ? 'Blue Dart ready' : (healthInfo.shiprocket_configured || healthInfo.provider_configured) ? 'Shiprocket ready' : 'No courier API configured';
+      const readyProvider = healthInfo.universal_scraper_configured ? 'Universal multi-carrier ready' : healthInfo.blue_dart_configured ? 'Blue Dart ready' : healthInfo.shiprocket_configured ? 'Shiprocket ready' : 'No courier API configured';
       setBackendStatus('Connected — ' + readyProvider);
       Alert.alert('Backend connected', readyProvider + ' on the server.');
     } catch (error) {
@@ -156,7 +153,6 @@ export default function App() {
     if (shipments.some(s => s.id.toLowerCase() === value.toLowerCase())) { Alert.alert('Already added', 'This tracking number is already in your dashboard.'); return; }
     if (shipments.length >= 30) { Alert.alert('Dashboard limit reached', 'You can track up to 30 shipments. Remove one before adding another.'); return; }
     if (serverUrl && accessToken) {
-      if (courier !== 'Auto-detect' && courier !== 'Shiprocket' && courier !== 'Blue Dart') { Alert.alert('Courier not integrated yet', 'Live adapters are currently available for Shiprocket and Blue Dart only.'); return; }
       try {
         const created = await apiRequest<BackendRecord>(serverUrl, accessToken, '/api/v1/shipments', { method: 'POST', body: JSON.stringify({ awb: value, courier }) });
         const shipment = fromBackend(created);
@@ -179,9 +175,9 @@ export default function App() {
           <View style={styles.brandMark}><Text style={styles.brandGlyph}>P</Text></View>
           <View style={{ flex: 1 }}>
             <Text style={styles.brand}>PARCELFLOW</Text>
-            <Text style={styles.brandSub}>MEDKART TRACK CENTRE</Text>
+            <Text style={styles.brandSub}>PERSONAL MULTI-COURIER TRACKER</Text>
           </View>
-          <Pill tone={backendStatus.includes('Shiprocket ready') || backendStatus.includes('Blue Dart ready') ? 'green' : 'amber'}>{backendStatus.includes('Shiprocket ready') || backendStatus.includes('Blue Dart ready') ? 'LIVE READY' : backendStatus.startsWith('Connected') ? 'BACKEND ONLY' : 'PREVIEW'}</Pill>
+          <Pill tone={backendStatus.includes('Universal multi-carrier ready') || backendStatus.includes('Shiprocket ready') || backendStatus.includes('Blue Dart ready') ? 'green' : 'amber'}>{backendStatus.includes('Universal multi-carrier ready') || backendStatus.includes('Shiprocket ready') || backendStatus.includes('Blue Dart ready') ? 'LIVE READY' : backendStatus.startsWith('Connected') ? 'BACKEND ONLY' : 'PREVIEW'}</Pill>
         </View>
 
         <View style={styles.hero}>
@@ -209,7 +205,7 @@ export default function App() {
             {couriers.map(c => <Pressable key={c} onPress={() => setCourier(c)} style={[styles.courierChip, courier === c && styles.courierChipActive]}><Text style={[styles.courierText, courier === c && styles.courierTextActive]}>{c}</Text></Pressable>)}
           </ScrollView>
           <Pressable style={styles.addButton} onPress={addShipment}><Text style={styles.addButtonText}>＋  Add shipment</Text></Pressable>
-          <Text style={styles.helper}>Live tracking is available through Shiprocket or Blue Dart when the matching server credentials are active.</Text>
+          <Text style={styles.helper}>Auto-detect can check thousands of courier services. Shiprocket and Blue Dart official connections are also supported when configured.</Text>
         </View>
 
         <View style={styles.sectionHeader}>
@@ -249,7 +245,7 @@ export default function App() {
               <Text style={styles.eventMeta}>{[event.date, event.location].filter(Boolean).join(' • ')}</Text>
             </View>
           )))}
-          {!shipments.some(shipment => shipment.tracking?.scans?.length) && <Text style={styles.helper}>No provider scan events yet. Refresh a saved Shiprocket shipment after connecting the backend.</Text>}
+          {!shipments.some(shipment => shipment.tracking?.scans?.length) && <Text style={styles.helper}>No provider scan events yet. Refresh a saved shipment after connecting the backend.</Text>}
         </View>}
         <View style={styles.notice}><Text style={styles.noticeTitle}>Tracking integrity</Text><Text style={styles.noticeCopy}>Only a successful response from the authorised courier provider is shown as live tracking. Local-only AWBs and sample cards are not presented as verified scans or delivery estimates.</Text></View>
 

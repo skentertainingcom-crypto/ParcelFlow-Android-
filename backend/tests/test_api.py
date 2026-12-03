@@ -75,9 +75,50 @@ class TrackingApiTests(unittest.TestCase):
         self.assertTrue(tracking["verified"])
         self.assertEqual(tracking["scans"][0]["location"], "Jaipur")
 
-    def test_unimplemented_courier_is_rejected(self):
+    def test_delhivery_is_accepted_for_universal_tracking(self):
         response = self.client.post("/api/v1/shipments", json={"awb": "TEST98765", "courier": "Delhivery"}, headers=self.headers)
-        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json()["courier"], "Delhivery")
+
+    def test_universal_tracking_response_normalization(self):
+        main.SCRAPER_HOSTPORT = "127.0.0.1:8081"
+        main.SCRAPER_TOKEN = "test-scraper-token"
+        payload = {
+            "carrier": "ups", "source": "carrier",
+            "result": {
+                "status": "IN TRANSIT", "current_stage": "in_transit",
+                "expected_delivery": "2026-12-05",
+                "events": [{"time": "2026-12-03T10:00:00+05:30", "description": "Arrived at facility", "location": "Jaipur", "stage": "in_transit"}],
+            },
+            "attempts": [],
+        }
+        with patch.object(main.httpx, "post", return_value=FakeResponse(payload=payload)):
+            tracking = main.fetch_universal_tracking("TEST12345")
+        self.assertEqual(tracking["courier"], "ups")
+        self.assertEqual(tracking["status"], "IN TRANSIT")
+        self.assertTrue(tracking["verified"])
+        self.assertEqual(tracking["scans"][0]["location"], "Jaipur")
+
+    def test_delhivery_refresh_uses_universal_engine(self):
+        main.SCRAPER_HOSTPORT = "127.0.0.1:8081"
+        main.SCRAPER_TOKEN = "test-scraper-token"
+        payload = {
+            "carrier": "delhivery", "source": "carrier",
+            "result": {
+                "status": "IN TRANSIT", "current_stage": "in_transit",
+                "events": [{"time": "2026-12-03T10:00:00+05:30", "description": "Arrived at facility", "location": "Jaipur", "stage": "in_transit"}],
+            },
+            "attempts": [],
+        }
+        created = self.client.post("/api/v1/shipments", json={"awb": "DLV123456789", "courier": "Delhivery"}, headers=self.headers)
+        self.assertEqual(created.status_code, 201)
+        shipment_id = created.json()["id"]
+        with patch.object(main.httpx, "post", return_value=FakeResponse(payload=payload)):
+            refreshed = self.client.post(f"/api/v1/shipments/{shipment_id}/refresh", headers=self.headers)
+        self.assertEqual(refreshed.status_code, 200)
+        self.assertEqual(refreshed.json()["courier"], "delhivery")
+        self.assertTrue(refreshed.json()["verified"])
+        self.assertEqual(refreshed.json()["scans"][0]["location"], "Jaipur")
 
 
 if __name__ == "__main__":
