@@ -3,6 +3,9 @@ from __future__ import annotations
 import hmac
 import json
 import os
+import re
+from html import unescape
+from html.parser import HTMLParser
 import sqlite3
 import time
 import xml.etree.ElementTree as ET
@@ -224,6 +227,123 @@ def fetch_bluedart_tracking(awb: str) -> dict[str, Any]:
     }
 
 
+class _BlueDartPageParser(HTMLParser):
+    """Extract public TrackDart scan rows without depending on page styling."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.rows: list[list[str]] = []
+        self._row: list[str] | None = None
+        self._cell: list[str] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() == "tr":
+            self._row = []
+        elif tag.lower() in ("td", "th") and self._row is not None:
+            self._cell = []
+
+    def handle_data(self, data: str) -> None:
+        if self._cell is not None:
+            self._cell.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if tag in ("td", "th") and self._cell is not None and self._row is not None:
+            value = " ".join(" ".join(self._cell).split())
+            self._row.append(value)
+            self._cell = None
+        elif tag == "tr" and self._row is not None:
+            if self._row:
+                self.rows.append(self._row)
+            self._row = None
+            self._cell = None
+
+
+def _bluedart_label_value(page: str, label: str) -> str:
+    pattern = rf"<label[^>]*>\s*{re.escape(label)}\s*</label>\s*(?:<p[^>]*>)?\s*([^<]+)"
+    match = re.search(pattern, page, re.IGNORECASE)
+    return unescape(match.group(1)).strip() if match else ""
+
+
+def fetch_bluedart_public_tracking(awb: str) -> dict[str, Any]:
+    """Use Blue Dart's public TrackDart result page; no CAPTCHA or access-control bypass."""
+    url = "https://www.bluedart.com/web/guest/trackdartresultthirdparty"
+    try:
+        response = httpx.get(
+            url,
+            params={"trackFor": "0", "trackNo": awb},
+            headers={
+                "User-Agent": "Mozilla/5.0 (compatible; ParcelFlowPersonalTracker/1.0)",
+                "Accept": "text/html,application/xhtml+xml",
+            },
+            timeout=min(SHIPROCKET_TIMEOUT, 25.0),
+            follow_redirects=True,
+        )
+        if response.status_code in (403, 429):
+            raise HTTPException(status_code=503, detail="Blue Dart public tracking is temporarily blocking automated requests. Try again later.")
+        response.raise_for_status()
+        page = response.text
+    except HTTPException:
+        raise
+    except httpx.HTTPStatusError:
+        raise HTTPException(status_code=502, detail="Blue Dart public tracking page rejected the request.")
+    except httpx.HTTPError:
+        raise HTTPException(status_code=502, detail="Blue Dart public tracking page could not be reached.")
+
+    page_lower = page.lower()
+    if any(marker in page_lower for marker in ("captcha", "access denied", "verify you are human")):
+        raise HTTPException(status_code=503, detail="Blue Dart requires a browser verification step; automated tracking was not bypassed.")
+
+    parser = _BlueDartPageParser()
+    parser.feed(page)
+    scans: list[dict[str, str]] = []
+    date_pattern = re.compile(r"^\d{1,2}\s+[A-Za-z]{3}\s+\d{4}$")
+    time_pattern = re.compile(r"^\d{1,2}:\d{2}$")
+    for cells in parser.rows:
+        if len(cells) < 4 or not date_pattern.match(cells[2]) or not time_pattern.match(cells[3]):
+            continue
+        location, activity, scan_date, scan_time = cells[:4]
+        if not location or not activity:
+            continue
+        scans.append({
+            "location": location,
+            "activity": activity,
+            "date": f"{scan_date} {scan_time}",
+            "time": scan_time,
+        })
+
+    status_match = re.search(
+        r"<label[^>]*>\s*Status\s*</label>\s*<p[^>]*>(.*?)</p>",
+        page,
+        re.IGNORECASE | re.DOTALL,
+    )
+    current_status = " ".join(unescape(re.sub(r"<[^>]+>", " ", status_match.group(1))).split()) if status_match else ""
+    eta_match = re.search(
+        r"Expected Date of Delivery\s*(?:&nbsp;|\s|&#160;)*</label>\s*([^<]+)",
+        page,
+        re.IGNORECASE,
+    )
+    eta = unescape(eta_match.group(1)).strip() if eta_match else ""
+    if not scans and not current_status:
+        if "records not found" in page_lower or "there is no information" in page_lower:
+            raise HTTPException(status_code=404, detail="Blue Dart has no public tracking record for this waybill yet.")
+        raise HTTPException(status_code=502, detail="Blue Dart returned a page without a recognisable shipment record.")
+
+    return {
+        "awb": awb,
+        "courier": "Blue Dart",
+        "source": "Blue Dart public TrackDart",
+        "status": current_status or scans[0]["activity"],
+        "destination": _bluedart_label_value(page, "Destination") or "Not supplied by provider",
+        "origin": _bluedart_label_value(page, "Origin") or "Not supplied by provider",
+        "eta": eta or "Not supplied by provider",
+        "estimated_delivery": eta or "Not supplied by provider",
+        "verified": bool(scans or current_status),
+        "last_updated": datetime.now(timezone.utc).isoformat(),
+        "scans": scans,
+    }
+
+
 def normalize_tracking(awb: str, payload: dict[str, Any]) -> dict[str, Any]:
     data = payload.get("tracking_data") or payload
     if not isinstance(data, dict):
@@ -403,6 +523,11 @@ def refresh_shipment(shipment_id: str):
             normalized = fetch_bluedart_tracking(row["awb"])
         except HTTPException:
             normalized = None
+        if not normalized or not normalized.get("verified"):
+            try:
+                normalized = fetch_bluedart_public_tracking(row["awb"])
+            except HTTPException:
+                normalized = None
     elif row["courier"] == "Shiprocket":
         try:
             payload = fetch_tracking(row["awb"])

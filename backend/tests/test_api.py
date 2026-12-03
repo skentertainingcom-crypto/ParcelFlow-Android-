@@ -18,6 +18,7 @@ class FakeResponse:
     def __init__(self, payload=None, body=""):
         self.payload = payload or {}
         self.text = body
+        self.status_code = 200
 
     def json(self):
         return self.payload
@@ -74,6 +75,26 @@ class TrackingApiTests(unittest.TestCase):
         self.assertEqual(tracking["status"], "IN TRANSIT")
         self.assertTrue(tracking["verified"])
         self.assertEqual(tracking["scans"][0]["location"], "Jaipur")
+
+    def test_bluedart_public_page_tracking_parser(self):
+        page = """
+        <div><label>Status </label><p>In Transit Await Delivery Information</p></div>
+        <h4><label>Expected Date of Delivery &nbsp;</label> 04 Dec 2026</h4>
+        <table>
+          <tr><th>Location</th><th>Details</th><th>Date</th><th>Time</th></tr>
+          <tr><td>Delhi Hub</td><td>Shipment Further Connected</td><td>03 Dec 2026</td><td>16:36</td></tr>
+          <tr><td>Ahmedabad Hub</td><td>Shipment Arrived</td><td>03 Dec 2026</td><td>04:22</td></tr>
+        </table>
+        """
+        with patch.object(main.httpx, "get", return_value=FakeResponse(body=page)):
+            tracking = main.fetch_bluedart_public_tracking("TEST12345")
+        self.assertEqual(tracking["courier"], "Blue Dart")
+        self.assertEqual(tracking["status"], "In Transit Await Delivery Information")
+        self.assertEqual(tracking["eta"], "04 Dec 2026")
+        self.assertTrue(tracking["verified"])
+        self.assertEqual(len(tracking["scans"]), 2)
+        self.assertEqual(tracking["scans"][0]["location"], "Delhi Hub")
+        self.assertEqual(tracking["scans"][0]["date"], "03 Dec 2026 16:36")
 
     def test_delhivery_is_accepted_for_universal_tracking(self):
         response = self.client.post("/api/v1/shipments", json={"awb": "TEST98765", "courier": "Delhivery"}, headers=self.headers)
