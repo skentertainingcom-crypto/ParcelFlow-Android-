@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
+import { enableBackgroundTracking, disableBackgroundTracking, isBackgroundTrackingEnabled } from './backgroundTracking';
 import {
   Alert, Keyboard, Pressable, SafeAreaView, ScrollView, StatusBar,
   StyleSheet, Text, TextInput, View,
@@ -55,6 +56,11 @@ export default function App() {
   const [accessToken, setAccessToken] = useState('');
   const [backendStatus, setBackendStatus] = useState('Checking deployed backend…');
   const [connecting, setConnecting] = useState(false);
+  const [backgroundEnabled, setBackgroundEnabled] = useState(false);
+
+  useEffect(() => {
+    isBackgroundTrackingEnabled().then(setBackgroundEnabled).catch(() => setBackgroundEnabled(false));
+  }, []);
 
   useEffect(() => {
     AsyncStorage.getItem('medkart.shipments.v1')
@@ -102,6 +108,27 @@ export default function App() {
   const filtered = useMemo(() => shipments.filter(s => s.id.toLowerCase().includes(query.toLowerCase())), [shipments, query]);
   const liveCount = shipments.filter(s => Boolean(s.tracking?.verified)).length;
 
+  const enableAutoTracking = async () => {
+    if (!serverUrl || !accessToken) { Alert.alert('Connect backend first', 'Save the backend URL and private access token before enabling automatic tracking.'); return; }
+    try {
+      await enableBackgroundTracking();
+      setBackgroundEnabled(true);
+      Alert.alert('Automatic tracking enabled', 'Android will refresh shipments in the background when its scheduler allows. Jaipur hub scan alerts are enabled. Background timing is controlled by Android and is not exact.');
+    } catch (error) {
+      Alert.alert('Could not enable automatic tracking', error instanceof Error ? error.message : 'Background tracking setup failed.');
+    }
+  };
+
+  const disableAutoTracking = async () => {
+    try {
+      await disableBackgroundTracking();
+      setBackgroundEnabled(false);
+      Alert.alert('Automatic tracking disabled', 'Background refresh and Jaipur hub alerts have been turned off.');
+    } catch (error) {
+      Alert.alert('Could not disable automatic tracking', error instanceof Error ? error.message : 'Background task update failed.');
+    }
+  };
+
   const connectBackend = async () => {
     const rawBase = serverUrl.trim();
     const base = rawBase.endsWith('/') ? rawBase.slice(0, -1) : rawBase;
@@ -130,6 +157,8 @@ export default function App() {
   };
 
   const disconnectBackend = async () => {
+    await disableBackgroundTracking();
+    setBackgroundEnabled(false);
     await Promise.all([SecureStore.deleteItemAsync('parcelflow.api.url'), SecureStore.deleteItemAsync('parcelflow.api.token')]);
     setServerUrl('');
     setAccessToken('');
@@ -234,6 +263,14 @@ export default function App() {
           <TextInput value={accessToken} onChangeText={setAccessToken} secureTextEntry autoCapitalize="none" autoCorrect={false} placeholder="Paste backend token here" placeholderTextColor="#647895" style={styles.input} />
           <Pressable style={styles.addButton} onPress={connectBackend} disabled={connecting}><Text style={styles.addButtonText}>{connecting ? 'Connecting…' : 'Connect private backend'}</Text></Pressable>
           <Pressable onPress={disconnectBackend} style={styles.removeButton}><Text style={styles.removeText}>Disconnect this device</Text></Pressable>
+          <View style={{ borderTopWidth: 1, borderTopColor: palette.line, marginTop: 14, paddingTop: 14 }}>
+            <Text style={styles.sectionTitle}>Automatic tracking</Text>
+            <Text style={styles.helper}>Background refresh runs on Android&apos;s schedule (minimum interval 15 minutes; actual timing may be later). New scans at a Jaipur hub can trigger a local notification. This uses the phone&apos;s battery and data.</Text>
+            <Pressable style={styles.addButton} onPress={backgroundEnabled ? disableAutoTracking : enableAutoTracking}>
+              <Text style={styles.addButtonText}>{backgroundEnabled ? 'Disable background refresh' : 'Enable background refresh + Jaipur alerts'}</Text>
+            </Pressable>
+            <Text style={styles.helper}>Background refresh: {backgroundEnabled ? 'Enabled' : 'Disabled'}</Text>
+          </View>
           <Text style={styles.helper}>Connection: {backendStatus}</Text>
         </View>}
         {tab === 'Activity' && <View style={styles.addCard}>
