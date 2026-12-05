@@ -1,0 +1,16 @@
+{
+  "name": "parcelflow-universal-tracking-engine",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Personal multi-carrier tracking service for ParcelFlow",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "dependencies": {
+    "universal-parcel-scraper": "0.1509.8"
+  }
+}

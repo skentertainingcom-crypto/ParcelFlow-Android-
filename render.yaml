@@ -1,0 +1,61 @@
+envVarGroups:
+  - name: parcelflow-scraper-auth
+    envVars:
+      - key: SCRAPER_TOKEN
+        generateValue: true
+
+services:
+  - type: web
+    name: medkart-tracking-api
+    branch: feat/medkart-tracking-foundation
+    runtime: python
+    plan: free
+    region: oregon
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: APP_ENV
+        value: production
+      - key: APP_ACCESS_TOKEN
+        generateValue: true
+      - key: SCRAPER_HOSTPORT
+        fromService:
+          type: web
+          name: parcelflow-scraper
+          property: hostport
+      - fromGroup: parcelflow-scraper-auth
+      - key: SCRAPER_TIMEOUT_SECONDS
+        value: 120
+      - key: SHIPROCKET_EMAIL
+        sync: false
+      - key: SHIPROCKET_PASSWORD
+        sync: false
+      - key: DATABASE_PATH
+        value: /tmp/parcelflow.db
+
+  - type: web
+    name: parcelflow-scraper
+    branch: feat/medkart-tracking-foundation
+    runtime: node
+    plan: free
+    region: oregon
+    rootDir: backend/tracking-engine
+    buildCommand: npm ci --omit=dev
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: 24.22.3
+      - fromGroup: parcelflow-scraper-auth
+      - key: SCRAPER_RATE_LIMIT
+        value: 10
+      - key: SCRAPER_MAX_CONCURRENT
+        value: 2
+      - key: SCRAPER_CACHE_MS
+        value: 600000
+      - key: SCRAPER_USER_AGENT
+        value: ParcelFlow-Personal
