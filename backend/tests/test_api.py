@@ -9,6 +9,7 @@ BACKEND_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND_ROOT))
 os.environ["APP_ACCESS_TOKEN"] = "T" * 48
 os.environ["DATABASE_PATH"] = str(Path(tempfile.gettempdir()) / "medkart-ci-test.db")
+os.environ["DATABASE_URL"] = ""  # Keep unit tests isolated on SQLite; Neon is tested separately.
 
 from fastapi.testclient import TestClient
 from app import main

@@ -21,6 +21,13 @@ from fastapi import Depends, FastAPI, Header, HTTPException, status
 from pydantic import BaseModel, Field
 
 load_dotenv()
+# Neon CLI writes project credentials to the repository-root .env.local file.
+# Load it for local development without overriding explicit process/backend env vars.
+for _env_parent in Path(__file__).resolve().parents:
+    _neon_env_file = _env_parent / ".env.local"
+    if _neon_env_file.is_file():
+        load_dotenv(_neon_env_file, override=False)
+        break
 
 APP_ENV = os.getenv("APP_ENV", "development").lower()
 ACCESS_TOKEN = os.getenv("APP_ACCESS_TOKEN", "")
