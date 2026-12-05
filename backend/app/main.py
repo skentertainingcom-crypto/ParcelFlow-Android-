@@ -25,6 +25,7 @@ load_dotenv()
 APP_ENV = os.getenv("APP_ENV", "development").lower()
 ACCESS_TOKEN = os.getenv("APP_ACCESS_TOKEN", "")
 DB_PATH = Path(os.getenv("DATABASE_PATH", "./data/parcelflow.db"))
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 SHIPROCKET_BASE = os.getenv("SHIPROCKET_BASE_URL", "https://apiv2.shiprocket.in/v1/external").rstrip("/")
 SHIPROCKET_EMAIL = os.getenv("SHIPROCKET_EMAIL", "")
 SHIPROCKET_PASSWORD = os.getenv("SHIPROCKET_PASSWORD", "")
@@ -44,16 +45,41 @@ SCRAPER_TIMEOUT = min(max(float(os.getenv("SCRAPER_TIMEOUT_SECONDS", "120")), 5.
 app = FastAPI(title="ParcelFlow Private Tracking API", version="1.1.0")
 
 
+class _SQLiteCompatConnection:
+    """Keep the same parameter style for SQLite development and PostgreSQL production."""
+
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        self._connection = connection
+
+    def execute(self, query: str, params: tuple[Any, ...] = ()):
+        return self._connection.execute(query.replace("%s", "?"), params)
+
+
 @contextmanager
 def db():
+    if DATABASE_URL:
+        import psycopg
+        from psycopg.rows import dict_row
+
+        conn = psycopg.connect(DATABASE_URL, row_factory=dict_row, connect_timeout=10, prepare_threshold=None)
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        return
+
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
+    sqlite_conn = sqlite3.connect(DB_PATH)
+    sqlite_conn.row_factory = sqlite3.Row
     try:
-        yield conn
-        conn.commit()
+        yield _SQLiteCompatConnection(sqlite_conn)
+        sqlite_conn.commit()
     finally:
-        conn.close()
+        sqlite_conn.close()
 
 
 def init_db() -> None:
@@ -476,7 +502,7 @@ def list_shipments():
     return {"items": [shipment_record(row) for row in rows], "limit": 30}
 
 
-def shipment_record(row: sqlite3.Row) -> dict[str, Any]:
+def shipment_record(row: Any) -> dict[str, Any]:
     normalized = json.loads(row["tracking_json"]) if row["tracking_json"] else None
     return {
         "id": row["id"], "awb": row["awb"], "courier": row["courier"],
@@ -492,14 +518,14 @@ def add_shipment(item: ShipmentCreate):
     if courier not in ("Auto-detect", "Shiprocket", "Blue Dart", "Delhivery", "DTDC", "Other"):
         raise HTTPException(status_code=400, detail="Unsupported courier selection.")
     with db() as conn:
-        count = conn.execute("SELECT COUNT(*) FROM shipments").fetchone()[0]
+        count = conn.execute("SELECT COUNT(*) AS count FROM shipments").fetchone()["count"]
         if count >= 30:
             raise HTTPException(status_code=409, detail="The 30-shipment account limit has been reached.")
-        if conn.execute("SELECT 1 FROM shipments WHERE lower(awb)=lower(?)", (awb,)).fetchone():
+        if conn.execute("SELECT 1 FROM shipments WHERE lower(awb)=lower(%s)", (awb,)).fetchone():
             raise HTTPException(status_code=409, detail="This AWB is already saved.")
         shipment_id = str(uuid4())
         conn.execute(
-            "INSERT INTO shipments(id, awb, courier, created_at) VALUES(?,?,?,?)",
+            "INSERT INTO shipments(id, awb, courier, created_at) VALUES(%s,%s,%s,%s)",
             (shipment_id, awb, courier, datetime.now(timezone.utc).isoformat()),
         )
     return {"id": shipment_id, "awb": awb, "courier": courier, "status": "saved", "tracking": None}
@@ -508,7 +534,7 @@ def add_shipment(item: ShipmentCreate):
 @app.delete("/api/v1/shipments/{shipment_id}", dependencies=[Depends(require_access)])
 def delete_shipment(shipment_id: str):
     with db() as conn:
-        cursor = conn.execute("DELETE FROM shipments WHERE id=?", (shipment_id,))
+        cursor = conn.execute("DELETE FROM shipments WHERE id=%s", (shipment_id,))
         if cursor.rowcount == 0:
             raise HTTPException(status_code=404, detail="Shipment not found.")
     return {"deleted": True}
@@ -517,7 +543,7 @@ def delete_shipment(shipment_id: str):
 @app.post("/api/v1/shipments/{shipment_id}/refresh", dependencies=[Depends(require_access)])
 def refresh_shipment(shipment_id: str):
     with db() as conn:
-        row = conn.execute("SELECT * FROM shipments WHERE id=?", (shipment_id,)).fetchone()
+        row = conn.execute("SELECT * FROM shipments WHERE id=%s", (shipment_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Shipment not found.")
     normalized = None
@@ -541,7 +567,7 @@ def refresh_shipment(shipment_id: str):
         normalized = fetch_universal_tracking(row["awb"], row["courier"])
     with db() as conn:
         conn.execute(
-            "UPDATE shipments SET tracking_json=?, last_checked_at=? WHERE id=?",
+            "UPDATE shipments SET tracking_json=%s, last_checked_at=%s WHERE id=%s",
             (json.dumps(normalized), datetime.now(timezone.utc).isoformat(), shipment_id),
         )
     return {"id": shipment_id, **normalized}
@@ -550,7 +576,7 @@ def refresh_shipment(shipment_id: str):
 @app.get("/api/v1/shipments/{shipment_id}/events", dependencies=[Depends(require_access)])
 def shipment_events(shipment_id: str):
     with db() as conn:
-        row = conn.execute("SELECT awb, tracking_json FROM shipments WHERE id=?", (shipment_id,)).fetchone()
+        row = conn.execute("SELECT awb, tracking_json FROM shipments WHERE id=%s", (shipment_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Shipment not found.")
     if not row["tracking_json"]:
