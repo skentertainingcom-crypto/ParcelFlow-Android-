@@ -131,6 +131,42 @@ class TrackingApiTests(unittest.TestCase):
         self.assertTrue(refreshed.json()["verified"])
         self.assertEqual(refreshed.json()["scans"][0]["location"], "Delhi Hub")
 
+    def test_bluedart_refresh_uses_shiprocket_fallback_before_universal(self):
+        created = self.client.post(
+            "/api/v1/shipments",
+            json={"awb": "TEST12345", "courier": "Blue Dart"},
+            headers=self.headers,
+        )
+        shipment_id = created.json()["id"]
+        shiprocket_payload = {
+            "tracking_data": {
+                "track_status": 1,
+                "shipment_track": [{
+                    "courier_name": "Blue Dart",
+                    "current_status": "IN TRANSIT",
+                    "origin": "Ahmedabad",
+                    "destination": "Jaipur",
+                }],
+                "shipment_track_activities": [{
+                    "date": "2026-12-06",
+                    "activity": "Arrived at Jaipur hub",
+                    "location": "Jaipur",
+                }],
+            }
+        }
+        with (
+            patch.object(main, "fetch_bluedart_tracking", side_effect=main.HTTPException(status_code=503, detail="No API credentials")),
+            patch.object(main, "fetch_bluedart_public_tracking", side_effect=main.HTTPException(status_code=502, detail="Public page unavailable")),
+            patch.object(main, "fetch_tracking", return_value=shiprocket_payload) as shiprocket_lookup,
+            patch.object(main, "fetch_universal_tracking", side_effect=AssertionError("universal fallback should not run")),
+        ):
+            refreshed = self.client.post(f"/api/v1/shipments/{shipment_id}/refresh", headers=self.headers)
+        self.assertEqual(refreshed.status_code, 200)
+        self.assertTrue(refreshed.json()["verified"])
+        self.assertEqual(refreshed.json()["courier"], "Blue Dart")
+        self.assertEqual(refreshed.json()["scans"][0]["location"], "Jaipur")
+        shiprocket_lookup.assert_called_once_with("TEST12345")
+
     def test_delhivery_is_accepted_for_universal_tracking(self):
         response = self.client.post("/api/v1/shipments", json={"awb": "TEST98765", "courier": "Delhivery"}, headers=self.headers)
         self.assertEqual(response.status_code, 201)

@@ -571,6 +571,16 @@ def refresh_shipment(shipment_id: str):
                 normalized = fetch_bluedart_public_tracking(row["awb"])
             except HTTPException:
                 normalized = None
+        # Medkart may have booked Blue Dart through Shiprocket. Try its AWB lookup
+        # before the independent scraper, which can be blocked by carrier web pages.
+        if not normalized or not normalized.get("verified"):
+            try:
+                shiprocket_payload = fetch_tracking(row["awb"])
+                shiprocket_result = normalize_tracking(row["awb"], shiprocket_payload)
+                if shiprocket_result.get("verified"):
+                    normalized = shiprocket_result
+            except HTTPException:
+                pass
     elif row["courier"] == "Shiprocket":
         try:
             payload = fetch_tracking(row["awb"])
