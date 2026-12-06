@@ -103,6 +103,62 @@ class TrackingApiTests(unittest.TestCase):
         self.assertEqual(tracking["scans"][0]["location"], "Delhi Hub")
         self.assertEqual(tracking["scans"][0]["date"], "03 Dec 2026 16:36")
 
+    def test_shiprocket_public_page_parser_sorts_latest_scan_first(self):
+        page = """
+        <ul>
+          <li><span>Activity : <activity>OLDER SCAN</activity></span><span>Location : <activity>AHMEDABAD E-TAIL HUB</activity></span><span class="date">05 Dec</span><span class="time">08:19 AM</span></li>
+          <li><span>Activity : <activity>NEWER SCAN</activity></span><span>Location : <activity>JAIPUR HUB</activity></span><span class="date">06 Dec</span><span class="time">06:37 AM</span></li>
+        </ul>
+        """
+        with patch.object(main.httpx, "get", return_value=FakeResponse(body=page)):
+            tracking = main.fetch_shiprocket_public_tracking("TEST12345", "Blue Dart")
+        self.assertTrue(tracking["verified"])
+        self.assertEqual(tracking["source"], "Shiprocket public tracking page")
+        self.assertEqual(tracking["scans"][0]["location"], "JAIPUR HUB")
+        self.assertEqual(tracking["scans"][0]["date"], "2026-12-06 06:37")
+
+    def test_bluedart_refresh_uses_shiprocket_public_page_when_api_denies_permission(self):
+        created = self.client.post(
+            "/api/v1/shipments",
+            json={"awb": "TEST12345", "courier": "Blue Dart"},
+            headers=self.headers,
+        )
+        shipment_id = created.json()["id"]
+        permission_denied = {
+            "tracking_data": {
+                "error": "Unauthorized, You do not have permission to perform this action",
+                "track_status": 0,
+                "shipment_track": [],
+                "shipment_track_activities": [],
+            }
+        }
+        public_result = {
+            "awb": "TEST12345",
+            "courier": "Blue Dart",
+            "source": "Shiprocket public tracking page",
+            "status": "SHIPMENT OUTSCANNED TO NETWORK",
+            "verified": True,
+            "origin": "Not supplied by provider",
+            "destination": "Not supplied by provider",
+            "eta": "Not supplied by provider",
+            "estimated_delivery": "Not supplied by provider",
+            "scans": [
+                {"date": "2026-12-06 06:37", "location": "JAIPUR HUB", "activity": "SHIPMENT OUTSCANNED TO NETWORK"},
+                {"date": "2026-12-05 08:19", "location": "AHMEDABAD E-TAIL HUB", "activity": "SHIPMENT OUTSCANNED TO NETWORK"},
+            ],
+        }
+        with (
+            patch.object(main, "fetch_bluedart_tracking", side_effect=main.HTTPException(status_code=503, detail="No Blue Dart API access")),
+            patch.object(main, "fetch_tracking", return_value=permission_denied),
+            patch.object(main, "fetch_shiprocket_public_tracking", return_value=public_result),
+            patch.object(main, "fetch_bluedart_public_tracking", side_effect=AssertionError("Shiprocket public result should be used first")),
+            patch.object(main, "fetch_universal_tracking", side_effect=AssertionError("verified public result should stop fallback")),
+        ):
+            refreshed = self.client.post(f"/api/v1/shipments/{shipment_id}/refresh", headers=self.headers)
+        self.assertEqual(refreshed.status_code, 200)
+        self.assertTrue(refreshed.json()["verified"])
+        self.assertEqual(refreshed.json()["scans"][0]["location"], "JAIPUR HUB")
+
     def test_bluedart_refresh_uses_public_fallback_without_api_credentials(self):
         created = self.client.post(
             "/api/v1/shipments",
@@ -122,6 +178,7 @@ class TrackingApiTests(unittest.TestCase):
         }
         with (
             patch.object(main, "fetch_bluedart_tracking", side_effect=main.HTTPException(status_code=503, detail="No API credentials")),
+            patch.object(main, "fetch_shiprocket_public_tracking", side_effect=main.HTTPException(status_code=404, detail="No public record")),
             patch.object(main, "fetch_bluedart_public_tracking", return_value=public_result),
             patch.object(main, "fetch_universal_tracking", side_effect=AssertionError("fallback should not run")),
         ):

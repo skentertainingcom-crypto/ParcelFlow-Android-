@@ -380,6 +380,126 @@ def fetch_bluedart_public_tracking(awb: str) -> dict[str, Any]:
     }
 
 
+class _ShiprocketPublicPageParser(HTMLParser):
+    """Extract the public Shiprocket tracking timeline without reading buyer details."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.events: list[dict[str, str]] = []
+        self._event: dict[str, Any] | None = None
+        self._active: tuple[str, int | None] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag = tag.lower()
+        if tag == "li":
+            self._event = {"activities": [], "date": [], "time": []}
+            self._active = None
+        elif self._event is not None and tag == "activity":
+            self._event["activities"].append([])
+            self._active = ("activities", len(self._event["activities"]) - 1)
+        elif self._event is not None and tag == "span":
+            classes = dict(attrs).get("class") or ""
+            if "date" in classes.split():
+                self._active = ("date", None)
+            elif "time" in classes.split():
+                self._active = ("time", None)
+
+    def handle_data(self, data: str) -> None:
+        if self._event is None or self._active is None:
+            return
+        key, index = self._active
+        if key == "activities" and index is not None:
+            self._event[key][index].append(data)
+        else:
+            self._event[key].append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if tag in ("activity", "span"):
+            self._active = None
+        elif tag == "li" and self._event is not None:
+            activities = [" ".join(parts).strip() for parts in self._event["activities"]]
+            if len(activities) >= 2 and activities[0] and activities[1]:
+                self.events.append({
+                    "activity": activities[0],
+                    "location": activities[1],
+                    "date_label": " ".join(self._event["date"]).strip(),
+                    "time_label": " ".join(self._event["time"]).strip(),
+                })
+            self._event = None
+            self._active = None
+
+
+def fetch_shiprocket_public_tracking(awb: str, courier: str = "Auto-detect") -> dict[str, Any]:
+    """Read scan events from the shipment's public Shiprocket tracking page."""
+    url = f"https://shiprocket.co/tracking/{awb}"
+    try:
+        response = httpx.get(
+            url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (compatible; ParcelFlowPersonalTracker/1.0)",
+                "Accept": "text/html,application/xhtml+xml",
+            },
+            timeout=min(SHIPROCKET_TIMEOUT, 25.0),
+            follow_redirects=True,
+        )
+        if response.status_code in (403, 429):
+            raise HTTPException(status_code=503, detail="Shiprocket public tracking is temporarily unavailable.")
+        response.raise_for_status()
+        page = response.text
+    except HTTPException:
+        raise
+    except httpx.HTTPStatusError:
+        raise HTTPException(status_code=502, detail="Shiprocket public tracking page rejected the request.")
+    except httpx.HTTPError:
+        raise HTTPException(status_code=502, detail="Shiprocket public tracking page could not be reached.")
+
+    page_lower = page.lower()
+    if any(marker in page_lower for marker in ("access denied", "verify you are human")):
+        raise HTTPException(status_code=503, detail="Shiprocket requires browser verification; automated tracking was not bypassed.")
+
+    parser = _ShiprocketPublicPageParser()
+    parser.feed(page)
+    now_year = datetime.now().year
+    scans_with_dates: list[tuple[datetime, dict[str, str]]] = []
+    for event in parser.events:
+        date_label = event.get("date_label", "")
+        time_label = event.get("time_label", "")
+        parsed_at: datetime | None = None
+        if date_label and time_label:
+            date_with_year = date_label if re.search(r"\b\d{4}\b", date_label) else f"{date_label} {now_year}"
+            try:
+                parsed_at = datetime.strptime(f"{date_with_year} {time_label}", "%d %b %Y %I:%M %p")
+            except ValueError:
+                parsed_at = None
+        scan_date = parsed_at.strftime("%Y-%m-%d %H:%M") if parsed_at else " ".join((date_label, time_label)).strip()
+        scans_with_dates.append((parsed_at or datetime.min, {
+            "activity": event["activity"],
+            "location": event["location"],
+            "date": scan_date or "Date not supplied",
+            "time": time_label,
+        }))
+
+    if not scans_with_dates:
+        raise HTTPException(status_code=404, detail="Shiprocket public page contains no recognisable scan events.")
+
+    scans_with_dates.sort(key=lambda item: item[0], reverse=True)
+    scans = [item[1] for item in scans_with_dates]
+    return {
+        "awb": awb,
+        "courier": courier if courier != "Auto-detect" else "Shiprocket",
+        "source": "Shiprocket public tracking page",
+        "status": scans[0]["activity"],
+        "origin": "Not supplied by provider",
+        "destination": "Not supplied by provider",
+        "eta": "Not supplied by provider",
+        "estimated_delivery": "Not supplied by provider",
+        "verified": True,
+        "last_updated": datetime.now(timezone.utc).isoformat(),
+        "scans": scans,
+    }
+
+
 def normalize_tracking(awb: str, payload: dict[str, Any]) -> dict[str, Any]:
     data = payload.get("tracking_data") or payload
     if not isinstance(data, dict):
@@ -566,13 +686,8 @@ def refresh_shipment(shipment_id: str):
             normalized = fetch_bluedart_tracking(row["awb"])
         except HTTPException:
             normalized = None
-        if not normalized or not normalized.get("verified"):
-            try:
-                normalized = fetch_bluedart_public_tracking(row["awb"])
-            except HTTPException:
-                normalized = None
-        # Medkart may have booked Blue Dart through Shiprocket. Try its AWB lookup
-        # before the independent scraper, which can be blocked by carrier web pages.
+        # Medkart may have booked Blue Dart through Shiprocket. Try the authenticated
+        # Shiprocket lookup before falling back to the public tracking timeline.
         if not normalized or not normalized.get("verified"):
             try:
                 shiprocket_payload = fetch_tracking(row["awb"])
@@ -587,8 +702,29 @@ def refresh_shipment(shipment_id: str):
             normalized = normalize_tracking(row["awb"], payload)
         except HTTPException:
             normalized = None
+
+    # Public Shiprocket tracking is a read-only fallback when API permissions
+    # are unavailable. It exposes scan events but not buyer account details.
+    if not normalized or not normalized.get("verified"):
+        try:
+            normalized = fetch_shiprocket_public_tracking(row["awb"], row["courier"])
+        except HTTPException:
+            normalized = None
+    if (not normalized or not normalized.get("verified")) and row["courier"] == "Blue Dart":
+        try:
+            normalized = fetch_bluedart_public_tracking(row["awb"])
+        except HTTPException:
+            normalized = None
     if not normalized or not normalized.get("verified"):
         normalized = fetch_universal_tracking(row["awb"], row["courier"])
+
+    # Preserve metadata from a prior verified result if the public timeline does
+    # not publish origin, destination, or estimated delivery.
+    if row["tracking_json"]:
+        previous = json.loads(row["tracking_json"])
+        for field in ("origin", "destination", "eta", "estimated_delivery"):
+            if normalized.get(field) == "Not supplied by provider" and previous.get(field):
+                normalized[field] = previous[field]
     with db() as conn:
         conn.execute(
             "UPDATE shipments SET tracking_json=%s, last_checked_at=%s WHERE id=%s",
