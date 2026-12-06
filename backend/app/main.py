@@ -432,12 +432,19 @@ def fetch_universal_tracking(awb: str, courier: str = "Auto-detect") -> dict[str
     }
     if courier in carrier_ids:
         tracking_request["carrier"] = carrier_ids[courier]
+    scraper_address = SCRAPER_HOSTPORT.strip().rstrip("/")
+    if scraper_address.startswith(("http://", "https://")):
+        scraper_base_url = scraper_address
+    else:
+        scraper_scheme = "https://" if scraper_address.lower().endswith(".onrender.com") else "http://"
+        scraper_base_url = scraper_scheme + scraper_address
     try:
         response = httpx.post(
-            f"http://{SCRAPER_HOSTPORT}/v1/track",
+            f"{scraper_base_url}/v1/track",
             headers={"Authorization": f"Bearer {SCRAPER_TOKEN}", "Accept": "application/json"},
             json=tracking_request,
             timeout=SCRAPER_TIMEOUT,
+            follow_redirects=True,
         )
         response.raise_for_status()
         payload = response.json()

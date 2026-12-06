@@ -155,6 +155,24 @@ class TrackingApiTests(unittest.TestCase):
         self.assertTrue(tracking["verified"])
         self.assertEqual(tracking["scans"][0]["location"], "Jaipur")
 
+    def test_universal_engine_uses_https_for_render_host_and_follows_redirects(self):
+        main.SCRAPER_HOSTPORT = "parcelflow-scraper.onrender.com"
+        main.SCRAPER_TOKEN = "test-scraper-token"
+        payload = {
+            "carrier": "blue-dart", "source": "carrier",
+            "result": {
+                "status": "IN TRANSIT",
+                "events": [{"time": "2026-12-06T10:00:00+05:30", "description": "Arrived", "location": "Jaipur", "stage": "in_transit"}],
+            },
+            "attempts": [],
+        }
+        with patch.object(main.httpx, "post", return_value=FakeResponse(payload=payload)) as request:
+            tracking = main.fetch_universal_tracking("TEST12345", "Blue Dart")
+        self.assertEqual(tracking["courier"], "blue-dart")
+        self.assertTrue(tracking["verified"])
+        self.assertEqual(request.call_args.args[0], "https://parcelflow-scraper.onrender.com/v1/track")
+        self.assertTrue(request.call_args.kwargs["follow_redirects"])
+
     def test_delhivery_refresh_uses_universal_engine(self):
         main.SCRAPER_HOSTPORT = "127.0.0.1:8081"
         main.SCRAPER_TOKEN = "test-scraper-token"
